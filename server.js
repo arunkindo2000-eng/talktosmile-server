@@ -12,7 +12,6 @@ const server = http.createServer(app);
 
 const PORT = process.env.PORT || 3000;
 
-// Comma separated list. Use "*" to allow every origin (testing only).
 const allowedOrigins = (
   process.env.ALLOWED_ORIGINS ||
   "https://talktosmile.online,https://www.talktosmile.online"
@@ -23,20 +22,28 @@ const allowedOrigins = (
 
 const allowAllOrigins = allowedOrigins.includes("*");
 
-const MAX_USERNAME_LENGTH = 20; // matches the frontend input
-const MAX_MESSAGE_LENGTH = 500; // matches the frontend input
+const MAX_USERNAME_LENGTH = 20;
+const MAX_MESSAGE_LENGTH = 500;
+const RELAX_AFTER_MS = 20000; // after this, a country filter is dropped so nobody waits forever
 
-// Behind Render / Railway / Nginx proxies.
+// Country codes shown in the setup page (self-declared by users).
+const COUNTRY_NAMES = {
+  IN: "🇮🇳 India", US: "🇺🇸 United States", GB: "🇬🇧 United Kingdom",
+  PK: "🇵🇰 Pakistan", BD: "🇧🇩 Bangladesh", NP: "🇳🇵 Nepal", LK: "🇱🇰 Sri Lanka",
+  AE: "🇦🇪 UAE", SA: "🇸🇦 Saudi Arabia", CA: "🇨🇦 Canada", AU: "🇦🇺 Australia",
+  DE: "🇩🇪 Germany", FR: "🇫🇷 France", TR: "🇹🇷 Turkey", EG: "🇪🇬 Egypt",
+  NG: "🇳🇬 Nigeria", ZA: "🇿🇦 South Africa", BR: "🇧🇷 Brazil", PH: "🇵🇭 Philippines",
+  ID: "🇮🇩 Indonesia", MY: "🇲🇾 Malaysia", SG: "🇸🇬 Singapore"
+};
+
 app.set("trust proxy", 1);
 
 const io = new Server(server, {
   cors: {
     origin: (origin, callback) => {
-      // No origin = non-browser clients or same-origin requests.
       if (!origin || allowAllOrigins || allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
-
       console.warn("BLOCKED ORIGIN:", origin);
       return callback(null, false);
     },
@@ -46,7 +53,7 @@ const io = new Server(server, {
   pingInterval: 25000,
   pingTimeout: 20000,
   connectTimeout: 20000,
-  maxHttpBufferSize: 1e5 // 100 KB is plenty for chat and WebRTC signaling
+  maxHttpBufferSize: 1e5
 });
 
 app.use(express.json({ limit: "10kb" }));
@@ -55,22 +62,20 @@ app.use(express.json({ limit: "10kb" }));
 // DATA
 // ======================================
 
-// Waiting users: socketId -> username
+// Waiting users: socketId -> { username, mode, me, want, relaxed }
 const waitingUsers = new Map();
-
 // Active users: socketId -> partnerSocketId
 const activeUsers = new Map();
-
 // Room lookup: socketId -> roomId
 const roomOf = new Map();
-
 // Usernames: socketId -> username
 const usernames = new Map();
+// Chat preferences: socketId -> { mode, me, want }
+const prefs = new Map();
+// Timers that relax the country filter: socketId -> timeout
+const relaxTimers = new Map();
 
-// Message rate limiting: socketId -> timestamps
 const messageLimits = new Map();
-
-// Signaling rate limiting: socketId -> timestamps
 const signalLimits = new Map();
 
 // ======================================
@@ -83,9 +88,9 @@ app.get("/", (req, res) => {
     status: "running",
     features: [
       "Random matching",
-      "Text chat",
+      "Text and voice modes",
+      "Country filter",
       "WebRTC signaling",
-      "Voice chat support",
       "Next stranger",
       "Disconnect"
     ]
@@ -101,7 +106,6 @@ app.get("/health", (req, res) => {
   });
 });
 
-// Lightweight endpoint for uptime pingers (keeps free hosts awake).
 app.get("/ping", (req, res) => {
   res.status(200).send("pong");
 });
@@ -122,15 +126,36 @@ function cleanUsername(value) {
   if (typeof value !== "string") return "Guest";
 
   const name = value
-    .replace(/[\u0000-\u001F\u007F<>]/g, "") // strip control chars and angle brackets
+    .replace(/[\u0000-\u001F\u007F<>]/g, "")
     .trim()
     .slice(0, MAX_USERNAME_LENGTH);
 
   return name || "Guest";
 }
 
+// Returns a valid 2-letter code from the list, otherwise "ANY".
+function cleanCountry(value) {
+  if (typeof value !== "string") return "ANY";
+  const code = value.trim().toUpperCase();
+  return COUNTRY_NAMES[code] ? code : "ANY";
+}
+
+function cleanMode(value) {
+  return value === "voice" ? "voice" : "text";
+}
+
+function countryLabel(code) {
+  return COUNTRY_NAMES[code] || "";
+}
+
 function removeFromWaiting(socketId) {
   waitingUsers.delete(socketId);
+
+  const timer = relaxTimers.get(socketId);
+  if (timer) {
+    clearTimeout(timer);
+    relaxTimers.delete(socketId);
+  }
 }
 
 function getPartner(socketId) {
@@ -159,6 +184,16 @@ function isWithinLimit(map, socketId, maxCount, windowMs) {
   return true;
 }
 
+// Does user x accept user y? (x wants a country, y says where they are from)
+function accepts(x, y) {
+  return x.relaxed || x.want === "ANY" || y.me === x.want;
+}
+
+// Same mode (text/voice) and both sides accept each other.
+function compatible(a, b) {
+  return a.mode === b.mode && accepts(a, b) && accepts(b, a);
+}
+
 // ======================================
 // END ACTIVE CHAT
 // ======================================
@@ -185,73 +220,113 @@ function leaveChat(socketId, notifyPartner = true) {
 // RANDOM MATCHING
 // ======================================
 
+// Creates the room and tells both users. `joiner` is the socket that just arrived.
+function pair(joinerId, joinerEntry, waiterId, waiterEntry) {
+  removeFromWaiting(joinerId);
+  removeFromWaiting(waiterId);
+
+  const roomId = crypto.randomUUID();
+
+  activeUsers.set(joinerId, waiterId);
+  activeUsers.set(waiterId, joinerId);
+
+  roomOf.set(joinerId, roomId);
+  roomOf.set(waiterId, roomId);
+
+  // First waiting user becomes the WebRTC initiator.
+  io.to(waiterId).emit("matched", {
+    roomId,
+    partnerId: joinerId,
+    username: joinerEntry.username,
+    country: countryLabel(joinerEntry.me),
+    initiator: true
+  });
+
+  io.to(joinerId).emit("matched", {
+    roomId,
+    partnerId: waiterId,
+    username: waiterEntry.username,
+    country: countryLabel(waiterEntry.me),
+    initiator: false
+  });
+
+  console.log(
+    `MATCH [${joinerEntry.mode}]: ${waiterEntry.username} <-> ${joinerEntry.username}`
+  );
+}
+
+function findCompatibleWaiter(entry, selfId) {
+  for (const [waitingId, other] of [...waitingUsers.entries()]) {
+    const stillConnected = io.sockets.sockets.has(waitingId);
+
+    if (!stillConnected) {
+      removeFromWaiting(waitingId);
+      continue;
+    }
+
+    if (
+      waitingId !== selfId &&
+      !activeUsers.has(waitingId) &&
+      compatible(entry, other)
+    ) {
+      return waitingId;
+    }
+  }
+
+  return null;
+}
+
+// After a while, stop insisting on the chosen country so users are not stuck.
+function scheduleRelax(socketId) {
+  const entry = waitingUsers.get(socketId);
+  if (!entry || entry.want === "ANY") return;
+
+  const timer = setTimeout(() => {
+    relaxTimers.delete(socketId);
+
+    const current = waitingUsers.get(socketId);
+    if (!current) return;
+
+    current.relaxed = true;
+
+    const partnerId = findCompatibleWaiter(current, socketId);
+
+    if (partnerId) {
+      pair(socketId, current, partnerId, waitingUsers.get(partnerId));
+    }
+  }, RELAX_AFTER_MS);
+
+  relaxTimers.set(socketId, timer);
+}
+
 function findMatch(socket) {
   if (!socket.connected) return;
 
   const socketId = socket.id;
 
-  // Leave any previous chat and avoid duplicate queue entries.
   leaveChat(socketId, true);
   removeFromWaiting(socketId);
 
-  const username = usernames.get(socketId) || "Guest";
+  const p = prefs.get(socketId) || { mode: "text", me: "ANY", want: "ANY" };
 
-  // Find a valid waiting user (oldest first).
-  let partnerId = null;
+  const entry = {
+    username: usernames.get(socketId) || "Guest",
+    mode: p.mode,
+    me: p.me,
+    want: p.want,
+    relaxed: false
+  };
 
-  for (const waitingId of [...waitingUsers.keys()]) {
-    const stillConnected = io.sockets.sockets.has(waitingId);
+  const partnerId = findCompatibleWaiter(entry, socketId);
 
-    if (
-      waitingId !== socketId &&
-      stillConnected &&
-      !activeUsers.has(waitingId)
-    ) {
-      partnerId = waitingId;
-      break;
-    }
-
-    // Clean up stale entries.
-    if (!stillConnected) {
-      waitingUsers.delete(waitingId);
-    }
-  }
-
-  // No available partner: join the queue.
   if (!partnerId) {
-    waitingUsers.set(socketId, username);
+    waitingUsers.set(socketId, entry);
     socket.emit("waiting");
+    scheduleRelax(socketId);
     return;
   }
 
-  const partnerUsername = waitingUsers.get(partnerId) || "Guest";
-  waitingUsers.delete(partnerId);
-
-  // Create private room.
-  const roomId = crypto.randomUUID();
-
-  activeUsers.set(socketId, partnerId);
-  activeUsers.set(partnerId, socketId);
-
-  roomOf.set(socketId, roomId);
-  roomOf.set(partnerId, roomId);
-
-  // First waiting user becomes the WebRTC initiator.
-  io.to(partnerId).emit("matched", {
-    roomId,
-    partnerId: socketId,
-    username,
-    initiator: true
-  });
-
-  socket.emit("matched", {
-    roomId,
-    partnerId,
-    username: partnerUsername,
-    initiator: false
-  });
-
-  console.log(`MATCH: ${partnerUsername} <-> ${username}`);
+  pair(socketId, entry, partnerId, waitingUsers.get(partnerId));
 }
 
 // ======================================
@@ -263,7 +338,6 @@ io.on("connection", (socket) => {
 
   usernames.set(socket.id, "Guest");
 
-  // Send the count straight to the new user, then update everyone.
   socket.emit("online-count", io.engine.clientsCount);
   broadcastOnlineCount();
 
@@ -272,31 +346,28 @@ io.on("connection", (socket) => {
   // ----------------------------------
 
   socket.on("start-chat", (data) => {
-    const username = cleanUsername(
-      typeof data === "string" ? data : data?.username
+    const info = data && typeof data === "object" ? data : {};
+
+    usernames.set(
+      socket.id,
+      cleanUsername(typeof data === "string" ? data : info.username)
     );
 
-    usernames.set(socket.id, username);
+    prefs.set(socket.id, {
+      mode: cleanMode(info.mode),
+      me: cleanCountry(info.me),
+      want: cleanCountry(info.country)
+    });
 
     findMatch(socket);
   });
-
-  // ----------------------------------
-  // NEXT STRANGER
-  // ----------------------------------
 
   socket.on("next-stranger", () => {
-    // findMatch already leaves the current chat and notifies the partner.
     findMatch(socket);
   });
-
-  // ----------------------------------
-  // STOP CHAT
-  // ----------------------------------
 
   socket.on("stop-chat", () => {
     leaveChat(socket.id, true);
-
     socket.emit("chat-stopped");
   });
 
@@ -308,15 +379,12 @@ io.on("connection", (socket) => {
     if (!isWithinLimit(messageLimits, socket.id, 15, 5000)) return;
 
     const partnerId = getPartner(socket.id);
-
     if (!partnerId) return;
 
     const text = typeof data === "string" ? data : data?.text;
-
     if (typeof text !== "string") return;
 
     const message = text.trim().slice(0, MAX_MESSAGE_LENGTH);
-
     if (!message) return;
 
     io.to(partnerId).emit("message", {
@@ -330,18 +398,14 @@ io.on("connection", (socket) => {
   // ==================================
 
   function forwardSignal(eventName, data) {
-    // ICE candidates arrive in bursts, so allow a generous limit.
     if (!isWithinLimit(signalLimits, socket.id, 200, 10000)) return;
 
     const partnerId = getPartner(socket.id);
-
     if (!partnerId) return;
 
     const roomId = getRoom(socket.id);
-
     if (!roomId) return;
 
-    // Ignore signals for stale or incorrect rooms.
     if (
       data &&
       typeof data === "object" &&
@@ -357,10 +421,6 @@ io.on("connection", (socket) => {
   socket.on("offer", (data) => forwardSignal("offer", data));
   socket.on("answer", (data) => forwardSignal("answer", data));
   socket.on("ice-candidate", (data) => forwardSignal("ice-candidate", data));
-
-  // ----------------------------------
-  // END VOICE
-  // ----------------------------------
 
   socket.on("voice-end", () => {
     const partnerId = getPartner(socket.id);
@@ -380,6 +440,7 @@ io.on("connection", (socket) => {
     leaveChat(socket.id, true);
 
     usernames.delete(socket.id);
+    prefs.delete(socket.id);
     messageLimits.delete(socket.id);
     signalLimits.delete(socket.id);
 
@@ -406,7 +467,6 @@ function shutdown(signal) {
     server.close(() => process.exit(0));
   });
 
-  // Force exit if shutdown hangs.
   setTimeout(() => process.exit(1), 10000).unref();
 }
 
