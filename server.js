@@ -22,7 +22,7 @@ const allowedOrigins = (
 
 const allowAllOrigins = allowedOrigins.includes("*");
 
-const MAX_USERNAME_LENGTH = 20;
+const MAX_USERNAME_LENGTH = 200;
 const MAX_MESSAGE_LENGTH = 500;
 const RELAX_AFTER_MS = 20000; // after this, a country filter is dropped so nobody waits forever
 
