@@ -130,6 +130,8 @@ app.get("/", (req, res) => {
       "Random matching",
       "Text and voice modes",
       "Country filter",
+      "Report and block",
+      "Group chat with saved history",
       "WebRTC signaling",
       "Next stranger",
       "Disconnect"
@@ -730,5 +732,4 @@ io.on("connection", (socket) => {
   function forwardSignal(eventName, data) {
     if (!isWithinLimit(signalLimits, socket.id, 200, 10000)) return;
 
-    const partnerId = getPartner(socket.id);
-    if (!partnerId) retur
+    c
