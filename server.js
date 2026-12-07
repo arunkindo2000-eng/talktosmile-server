@@ -22,7 +22,7 @@ const allowedOrigins = (
 
 const allowAllOrigins = allowedOrigins.includes("*");
 
-const MAX_USERNAME_LENGTH = 200;
+const MAX_USERNAME_LENGTH = 20;
 const MAX_MESSAGE_LENGTH = 500;
 const RELAX_AFTER_MS = 20000; // after this, a country filter is dropped so nobody waits forever
 
@@ -58,6 +58,25 @@ const io = new Server(server, {
 
 app.use(express.json({ limit: "10kb" }));
 
+// Optional: save group chat history permanently in Firestore.
+// Without FIREBASE_SERVICE_ACCOUNT the history is kept in memory (lost when the server restarts).
+let db = null;
+
+if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+  try {
+    const admin = require("firebase-admin");
+
+    admin.initializeApp({
+      credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))
+    });
+
+    db = admin.firestore();
+    console.log("Firestore history enabled");
+  } catch (error) {
+    console.warn("Firestore disabled:", error.message);
+  }
+}
+
 // ======================================
 // DATA
 // ======================================
@@ -77,6 +96,27 @@ const relaxTimers = new Map();
 
 const messageLimits = new Map();
 const signalLimits = new Map();
+
+// Safety: report / block / temporary ban (kept in memory, reset when the server restarts)
+const clientIds = new Map();      // socketId -> persistent client id from the browser
+const blocks = new Map();         // clientId -> Set of clientIds it blocked
+const reportsAgainst = new Map(); // clientId -> [{ by, at }]
+const bans = new Map();           // clientId (or "ip:x") -> banned-until timestamp
+const reportLimits = new Map();
+
+const REPORT_REASONS = ["abuse", "sexual", "spam", "underage", "other"];
+const REPORTS_TO_BAN = 3;                 // distinct reporters within the window
+const REPORT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const BAN_MS = 60 * 60 * 1000;            // 1 hour
+// IP bans can hit innocent people on shared mobile networks, so they are off by default.
+const BAN_BY_IP = process.env.BAN_BY_IP === "true";
+
+// Group chat
+const GROUP_HISTORY_LIMIT = 50;                      // messages shown to someone who joins a room
+const GROUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;  // saved history expires after 7 days (Firestore TTL on "expireAt")
+const groupUsers = new Map();   // socketId -> { room, username, cid, uid }
+const groupHistory = new Map(); // room -> last messages
+const uidToCid = new Map();     // public short id -> clientId (used for reports)
 
 // ======================================
 // BASIC ROUTES
@@ -144,6 +184,143 @@ function cleanMode(value) {
   return value === "voice" ? "voice" : "text";
 }
 
+function cleanClientId(value, fallback) {
+  if (typeof value === "string" && /^[A-Za-z0-9-]{8,64}$/.test(value)) return value;
+  return fallback;
+}
+
+function getIp(socket) {
+  const xff = socket.handshake.headers["x-forwarded-for"];
+  const raw = (typeof xff === "string" ? xff.split(",")[0] : socket.handshake.address) || "";
+  return "ip:" + raw.trim();
+}
+
+function banRemainingMs(cid, ip) {
+  const now = Date.now();
+  let left = 0;
+
+  for (const key of BAN_BY_IP ? [cid, ip] : [cid]) {
+    const until = bans.get(key);
+    if (!until) continue;
+
+    if (until <= now) {
+      bans.delete(key);
+      continue;
+    }
+
+    left = Math.max(left, until - now);
+  }
+
+  return left;
+}
+
+function isBlocked(a, b) {
+  return Boolean((blocks.get(a) && blocks.get(a).has(b)) || (blocks.get(b) && blocks.get(b).has(a)));
+}
+
+// ---- Group chat helpers ----
+
+function groupRoomName(country) {
+  return "grp-" + (country === "ANY" ? "GLOBAL" : country);
+}
+
+function groupLabel(country) {
+  return country === "ANY" ? "🌍 Global Lounge" : COUNTRY_NAMES[country] + " Room";
+}
+
+function roomCount(room) {
+  const members = io.sockets.adapter.rooms.get(room);
+  return members ? members.size : 0;
+}
+
+async function loadGroupHistory(room) {
+  if (!groupHistory.has(room)) {
+    let list = [];
+
+    if (db) {
+      try {
+        const snap = await db
+          .collection("groupRooms").doc(room).collection("messages")
+          .orderBy("ts", "desc")
+          .limit(GROUP_HISTORY_LIMIT)
+          .get();
+
+        list = snap.docs
+          .map((d) => {
+            const m = d.data();
+            return { id: m.id, uid: m.uid, username: m.username, text: m.text, ts: m.ts };
+          })
+          .reverse();
+      } catch (error) {
+        console.warn("History load failed:", error.message);
+      }
+    }
+
+    if (!groupHistory.has(room)) groupHistory.set(room, list);
+  }
+
+  return groupHistory.get(room);
+}
+
+function pushGroupHistory(room, msg) {
+  const list = groupHistory.get(room) || [];
+
+  list.push(msg);
+  while (list.length > GROUP_HISTORY_LIMIT) list.shift();
+
+  groupHistory.set(room, list);
+}
+
+function saveGroupMessage(room, msg) {
+  if (!db) return;
+
+  db.collection("groupRooms").doc(room).collection("messages")
+    .add({ ...msg, expireAt: new Date(Date.now() + GROUP_RETENTION_MS) })
+    .catch((error) => console.warn("History save failed:", error.message));
+}
+
+function leaveGroup(socketId) {
+  const user = groupUsers.get(socketId);
+  if (!user) return;
+
+  groupUsers.delete(socketId);
+
+  const target = io.sockets.sockets.get(socketId);
+  if (target) target.leave(user.room);
+
+  io.to(user.room).emit("group-count", roomCount(user.room));
+  io.to(user.room).emit("group-system", `${user.username} left the room`);
+}
+
+// Records a report. Returns true if the reported user just got a temporary ban.
+function registerReport(reporter, reported, reportedSocketId, reason, username) {
+  const now = Date.now();
+
+  const list = (reportsAgainst.get(reported) || []).filter(
+    (r) => now - r.at < REPORT_WINDOW_MS
+  );
+
+  if (!list.some((r) => r.by === reporter)) list.push({ by: reporter, at: now });
+  reportsAgainst.set(reported, list);
+
+  // Only the reason and username are logged. Chat messages are never logged.
+  console.warn(`REPORT: reason=${reason} user="${username}" id=${reported} reports=${list.length}`);
+
+  if (list.length < REPORTS_TO_BAN) return false;
+
+  bans.set(reported, now + BAN_MS);
+
+  const target = reportedSocketId && io.sockets.sockets.get(reportedSocketId);
+
+  if (BAN_BY_IP && target) bans.set(getIp(target), now + BAN_MS);
+
+  console.warn(`TEMP BAN (${BAN_MS / 60000} min): ${reported}`);
+
+  if (target) target.emit("banned", { minutes: BAN_MS / 60000 });
+
+  return true;
+}
+
 function countryLabel(code) {
   return COUNTRY_NAMES[code] || "";
 }
@@ -191,7 +368,7 @@ function accepts(x, y) {
 
 // Same mode (text/voice) and both sides accept each other.
 function compatible(a, b) {
-  return a.mode === b.mode && accepts(a, b) && accepts(b, a);
+  return a.mode === b.mode && !isBlocked(a.cid, b.cid) && accepts(a, b) && accepts(b, a);
 }
 
 // ======================================
@@ -307,13 +484,14 @@ function findMatch(socket) {
   leaveChat(socketId, true);
   removeFromWaiting(socketId);
 
-  const p = prefs.get(socketId) || { mode: "text", me: "ANY", want: "ANY" };
+  const p = prefs.get(socketId) || { mode: "text", me: "ANY", want: "ANY", cid: socketId };
 
   const entry = {
     username: usernames.get(socketId) || "Guest",
     mode: p.mode,
     me: p.me,
     want: p.want,
+    cid: p.cid,
     relaxed: false
   };
 
@@ -353,10 +531,21 @@ io.on("connection", (socket) => {
       cleanUsername(typeof data === "string" ? data : info.username)
     );
 
+    const cid = cleanClientId(info.cid, socket.id);
+    clientIds.set(socket.id, cid);
+
+    const left = banRemainingMs(cid, getIp(socket));
+
+    if (left > 0) {
+      socket.emit("banned", { minutes: Math.ceil(left / 60000) });
+      return;
+    }
+
     prefs.set(socket.id, {
       mode: cleanMode(info.mode),
       me: cleanCountry(info.me),
-      want: cleanCountry(info.country)
+      want: cleanCountry(info.country),
+      cid
     });
 
     findMatch(socket);
@@ -393,6 +582,147 @@ io.on("connection", (socket) => {
     });
   });
 
+  // ----------------------------------
+  // REPORT USER
+  // ----------------------------------
+
+  socket.on("report-user", (data) => {
+    if (!isWithinLimit(reportLimits, socket.id, 5, 60000)) return;
+
+    const partnerId = getPartner(socket.id);
+    if (!partnerId) return;
+
+    const reason = REPORT_REASONS.includes(data && data.reason) ? data.reason : "other";
+    const reporter = clientIds.get(socket.id) || socket.id;
+    const reported = clientIds.get(partnerId) || partnerId;
+
+    socket.emit("report-ack");
+
+    if (registerReport(reporter, reported, partnerId, reason, usernames.get(partnerId))) {
+      leaveChat(partnerId, true);
+    }
+  });
+
+  // ----------------------------------
+  // BLOCK USER (then find someone new)
+  // ----------------------------------
+
+  socket.on("block-user", () => {
+    const partnerId = getPartner(socket.id);
+
+    if (partnerId) {
+      const me = clientIds.get(socket.id) || socket.id;
+      const other = clientIds.get(partnerId) || partnerId;
+
+      if (!blocks.has(me)) blocks.set(me, new Set());
+      if (blocks.get(me).size < 200) blocks.get(me).add(other);
+    }
+
+    findMatch(socket);
+  });
+
+  // ----------------------------------
+  // GROUP CHAT
+  // ----------------------------------
+
+  socket.on("join-group", async (data) => {
+    const info = data && typeof data === "object" ? data : {};
+    const cid = cleanClientId(info.cid, socket.id);
+    const left = banRemainingMs(cid, getIp(socket));
+
+    if (left > 0) {
+      socket.emit("banned", { minutes: Math.ceil(left / 60000) });
+      return;
+    }
+
+    leaveChat(socket.id, true);
+    leaveGroup(socket.id);
+
+    const username = cleanUsername(info.username);
+    const country = cleanCountry(info.country);
+    const room = groupRoomName(country);
+    const uid = crypto.createHash("sha1").update(cid).digest("hex").slice(0, 6);
+
+    clientIds.set(socket.id, cid);
+    usernames.set(socket.id, username);
+    uidToCid.set(uid, cid);
+    groupUsers.set(socket.id, { room, username, cid, uid });
+    socket.join(room);
+
+    const history = await loadGroupHistory(room);
+
+    // The user may have left while the history was loading.
+    if (!groupUsers.has(socket.id)) return;
+
+    socket.emit("group-joined", { label: groupLabel(country), uid, count: roomCount(room) });
+    socket.emit("group-history", history);
+
+    io.to(room).emit("group-count", roomCount(room));
+    socket.to(room).emit("group-system", `${username} joined the room`);
+  });
+
+  socket.on("leave-group", () => leaveGroup(socket.id));
+
+  socket.on("group-message", (data) => {
+    const user = groupUsers.get(socket.id);
+    if (!user) return;
+
+    if (!isWithinLimit(messageLimits, socket.id, 15, 5000)) return;
+
+    const text = typeof data === "string" ? data : data && data.text;
+    if (typeof text !== "string") return;
+
+    const body = text.trim().slice(0, MAX_MESSAGE_LENGTH);
+    if (!body) return;
+
+    const msg = {
+      id: crypto.randomUUID(),
+      uid: user.uid,
+      username: user.username,
+      text: body,
+      ts: Date.now()
+    };
+
+    pushGroupHistory(user.room, msg);
+    saveGroupMessage(user.room, msg);
+
+    io.to(user.room).emit("group-message", msg);
+  });
+
+  socket.on("group-report", (data) => {
+    if (!isWithinLimit(reportLimits, socket.id, 5, 60000)) return;
+
+    const user = groupUsers.get(socket.id);
+    if (!user) return;
+
+    const uid = data && typeof data.uid === "string" ? data.uid : "";
+    const reported = uidToCid.get(uid);
+
+    if (!reported || reported === user.cid) {
+      socket.emit("report-ack");
+      return;
+    }
+
+    const reason = REPORT_REASONS.includes(data.reason) ? data.reason : "other";
+
+    let targetSocketId = null;
+    let targetName = "unknown";
+
+    for (const [sid, member] of groupUsers) {
+      if (member.uid === uid) {
+        targetSocketId = sid;
+        targetName = member.username;
+        break;
+      }
+    }
+
+    const banned = registerReport(user.cid, reported, targetSocketId, reason, targetName);
+
+    socket.emit("report-ack");
+
+    if (banned && targetSocketId) leaveGroup(targetSocketId);
+  });
+
   // ==================================
   // WEBRTC SIGNALING
   // ==================================
@@ -401,83 +731,4 @@ io.on("connection", (socket) => {
     if (!isWithinLimit(signalLimits, socket.id, 200, 10000)) return;
 
     const partnerId = getPartner(socket.id);
-    if (!partnerId) return;
-
-    const roomId = getRoom(socket.id);
-    if (!roomId) return;
-
-    if (
-      data &&
-      typeof data === "object" &&
-      data.roomId &&
-      data.roomId !== roomId
-    ) {
-      return;
-    }
-
-    io.to(partnerId).emit(eventName, data);
-  }
-
-  socket.on("offer", (data) => forwardSignal("offer", data));
-  socket.on("answer", (data) => forwardSignal("answer", data));
-  socket.on("ice-candidate", (data) => forwardSignal("ice-candidate", data));
-
-  socket.on("voice-end", () => {
-    const partnerId = getPartner(socket.id);
-
-    if (partnerId) {
-      io.to(partnerId).emit("voice-end");
-    }
-  });
-
-  // ----------------------------------
-  // DISCONNECT
-  // ----------------------------------
-
-  socket.on("disconnect", (reason) => {
-    console.log("USER DISCONNECTED:", socket.id, reason);
-
-    leaveChat(socket.id, true);
-
-    usernames.delete(socket.id);
-    prefs.delete(socket.id);
-    messageLimits.delete(socket.id);
-    signalLimits.delete(socket.id);
-
-    broadcastOnlineCount();
-  });
-});
-
-// ======================================
-// ERROR HANDLING AND SHUTDOWN
-// ======================================
-
-process.on("unhandledRejection", (error) => {
-  console.error("UNHANDLED REJECTION:", error);
-});
-
-process.on("uncaughtException", (error) => {
-  console.error("UNCAUGHT EXCEPTION:", error);
-});
-
-function shutdown(signal) {
-  console.log(`${signal} received. Shutting down...`);
-
-  io.close(() => {
-    server.close(() => process.exit(0));
-  });
-
-  setTimeout(() => process.exit(1), 10000).unref();
-}
-
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
-
-// ======================================
-// SERVER START
-// ======================================
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`TalkToSmile server running on port ${PORT}`);
-  console.log("Allowed origins:", allowAllOrigins ? "ALL" : allowedOrigins.join(", "));
-});
+    if (!partnerId) retur
