@@ -732,4 +732,87 @@ io.on("connection", (socket) => {
   function forwardSignal(eventName, data) {
     if (!isWithinLimit(signalLimits, socket.id, 200, 10000)) return;
 
-    c
+    const partnerId = getPartner(socket.id);
+    if (!partnerId) return;
+
+    const roomId = getRoom(socket.id);
+    if (!roomId) return;
+
+    if (
+      data &&
+      typeof data === "object" &&
+      data.roomId &&
+      data.roomId !== roomId
+    ) {
+      return;
+    }
+
+    io.to(partnerId).emit(eventName, data);
+  }
+
+  socket.on("offer", (data) => forwardSignal("offer", data));
+  socket.on("answer", (data) => forwardSignal("answer", data));
+  socket.on("ice-candidate", (data) => forwardSignal("ice-candidate", data));
+
+  socket.on("voice-end", () => {
+    const partnerId = getPartner(socket.id);
+
+    if (partnerId) {
+      io.to(partnerId).emit("voice-end");
+    }
+  });
+
+  // ----------------------------------
+  // DISCONNECT
+  // ----------------------------------
+
+  socket.on("disconnect", (reason) => {
+    console.log("USER DISCONNECTED:", socket.id, reason);
+
+    leaveChat(socket.id, true);
+    leaveGroup(socket.id);
+
+    usernames.delete(socket.id);
+    prefs.delete(socket.id);
+    clientIds.delete(socket.id);
+    reportLimits.delete(socket.id);
+    messageLimits.delete(socket.id);
+    signalLimits.delete(socket.id);
+
+    broadcastOnlineCount();
+  });
+});
+
+// ======================================
+// ERROR HANDLING AND SHUTDOWN
+// ======================================
+
+process.on("unhandledRejection", (error) => {
+  console.error("UNHANDLED REJECTION:", error);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("UNCAUGHT EXCEPTION:", error);
+});
+
+function shutdown(signal) {
+  console.log(`${signal} received. Shutting down...`);
+
+  io.close(() => {
+    server.close(() => process.exit(0));
+  });
+
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
+// ======================================
+// SERVER START
+// ======================================
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`TalkToSmile server running on port ${PORT}`);
+  console.log("Allowed origins:", allowAllOrigins ? "ALL" : allowedOrigins.join(", "));
+});
