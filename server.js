@@ -812,6 +812,18 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 // SERVER START
 // ======================================
 
+// ======================================
+// TELEGRAM FRIENDS BOT (only runs when BOT_TOKEN is set)
+// ======================================
+
+if (process.env.BOT_TOKEN) {
+  try {
+    require("./telegram-bot")(app);
+  } catch (error) {
+    console.error("Telegram bot failed to start:", error.message);
+  }
+}
+
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`TalkToSmile server running on port ${PORT}`);
   console.log("Allowed origins:", allowAllOrigins ? "ALL" : allowedOrigins.join(", "));
