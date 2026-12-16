@@ -140,6 +140,7 @@ app.get("/", (req, res) => {
       "Country filter",
       "Report and block",
       "Group chat with saved history",
+      "Visitor statistics",
       "WebRTC signaling",
       "Next stranger",
       "Disconnect"
@@ -159,6 +160,173 @@ app.get("/health", (req, res) => {
 app.get("/ping", (req, res) => {
   res.status(200).send("pong");
 });
+
+// ======================================
+// VISITOR STATISTICS (shown on the welcome page)
+// ======================================
+
+// Optional: add the number of visitors you had BEFORE this counter started (only a real number,
+// for example from Google Analytics). Set STATS_BASE_TOTAL on the host.
+const STATS_BASE_TOTAL = Math.max(0, parseInt(process.env.STATS_BASE_TOTAL || "0", 10) || 0);
+const MAX_NEW_VISITORS_PER_IP_HOUR = 20;
+
+const stats = { total: 0, returning: 0, todayKey: "", today: 0 };
+const visitorCache = new Map(); // anonymous visitor hash -> { first, last, days }
+const visitIpLimits = new Map();
+let statsTimer = null;
+
+// Day boundary in India time (UTC+5:30).
+function dayKey() {
+  return new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function rollDay() {
+  const key = dayKey();
+
+  if (stats.todayKey !== key) {
+    stats.todayKey = key;
+    stats.today = 0;
+  }
+}
+
+function scheduleStatsSave() {
+  if (!db || statsTimer) return;
+
+  statsTimer = setTimeout(async () => {
+    statsTimer = null;
+
+    try {
+      await db.collection("stats").doc("site").set(stats, { merge: true });
+    } catch (error) {
+      console.warn("Stats save failed:", error.message);
+    }
+  }, 10000);
+
+  if (statsTimer.unref) statsTimer.unref();
+}
+
+async function loadStats() {
+  if (db) {
+    try {
+      const doc = await db.collection("stats").doc("site").get();
+
+      if (doc.exists) {
+        const saved = doc.data();
+        stats.total = saved.total || 0;
+        stats.returning = saved.returning || 0;
+        stats.todayKey = saved.todayKey || "";
+        stats.today = saved.today || 0;
+      }
+    } catch (error) {
+      console.warn("Stats load failed:", error.message);
+    }
+  }
+
+  rollDay();
+}
+
+// Counts one visitor. Only a hash of the browser id is kept, never the id itself or the IP.
+async function registerVisit(cid, ip) {
+  rollDay();
+
+  const hash = crypto.createHash("sha1").update("visit:" + cid).digest("hex");
+  let visitor = visitorCache.get(hash);
+
+  if (!visitor && db) {
+    try {
+      const doc = await db.collection("siteVisitors").doc(hash).get();
+      if (doc.exists) visitor = doc.data();
+    } catch (error) {
+      console.warn("Visitor lookup failed:", error.message);
+    }
+  }
+
+  const today = stats.todayKey;
+  let changed = false;
+
+  if (!visitor) {
+    // Stop one network from inflating the numbers with made-up ids.
+    if (!isWithinLimit(visitIpLimits, ip, MAX_NEW_VISITORS_PER_IP_HOUR, 60 * 60 * 1000)) return;
+
+    visitor = { first: today, last: today, days: 1 };
+    stats.total += 1;
+    stats.today += 1;
+    changed = true;
+  } else if (visitor.last !== today) {
+    visitor.last = today;
+    visitor.days = (visitor.days || 1) + 1;
+    stats.today += 1;
+
+    // "Comes back regularly" = visited on at least 2 different days.
+    if (visitor.days === 2) stats.returning += 1;
+    changed = true;
+  }
+
+  visitorCache.set(hash, visitor);
+
+  if (visitorCache.size > 5000) {
+    visitorCache.delete(visitorCache.keys().next().value);
+  }
+
+  if (changed) {
+    if (db) db.collection("siteVisitors").doc(hash).set(visitor).catch(() => {});
+    scheduleStatsSave();
+  }
+}
+
+function publicStats() {
+  rollDay();
+
+  return {
+    total: stats.total + STATS_BASE_TOTAL,
+    returning: stats.returning,
+    today: stats.today,
+    online: io.engine.clientsCount
+  };
+}
+
+function statsHeaders(req, res) {
+  const origin = req.headers.origin;
+
+  if (origin && (allowAllOrigins || allowedOrigins.includes(origin))) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+
+  res.setHeader("Cache-Control", "no-store");
+}
+
+app.get("/stats", (req, res) => {
+  statsHeaders(req, res);
+  res.json(publicStats());
+});
+
+// The welcome page calls this once per page load: it counts the visit and returns the numbers.
+app.get("/visit", async (req, res) => {
+  statsHeaders(req, res);
+
+  const cid = cleanClientId(req.query.cid, null);
+  const agent = String(req.headers["user-agent"] || "");
+
+  if (cid && !/bot|crawl|spider|headless|lighthouse|preview/i.test(agent)) {
+    try {
+      await registerVisit(cid, req.ip);
+    } catch (error) {
+      console.warn("Visit failed:", error.message);
+    }
+  }
+
+  res.json(publicStats());
+});
+
+// Clean old entries from the rate-limit map.
+setInterval(() => {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+
+  for (const [key, times] of visitIpLimits) {
+    if (!times.length || times[times.length - 1] < cutoff) visitIpLimits.delete(key);
+  }
+}, 10 * 60 * 1000).unref();
 
 // ======================================
 // ONLINE COUNT
@@ -1031,6 +1199,8 @@ if (process.env.BOT_TOKEN) {
     console.error("Telegram bot failed to start:", error.message);
   }
 }
+
+loadStats();
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`TalkToSmile server running on port ${PORT}`);
