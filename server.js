@@ -104,6 +104,14 @@ const reportsAgainst = new Map(); // clientId -> [{ by, at }]
 const bans = new Map();           // clientId (or "ip:x") -> banned-until timestamp
 const reportLimits = new Map();
 
+// Friends (the friend lists themselves live in each browser; the server only relays requests)
+const onlineById = new Map();     // public ID -> Set of socket ids
+const socketPid = new Map();      // socket id -> public ID
+const friendRequests = new Map(); // "fromSocket>toSocket" -> timestamp
+const invites = new Map();        // "fromSocket>toSocket" -> timestamp
+const friendLimits = new Map();
+const INVITE_TTL_MS = 60 * 1000;
+
 const REPORT_REASONS = ["abuse", "sexual", "spam", "underage", "other"];
 const REPORTS_TO_BAN = 3;                 // distinct reporters within the window
 const REPORT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -328,6 +336,46 @@ function publicId(cid) {
   return crypto.createHash("sha1").update(String(cid)).digest("hex").slice(0, 6).toUpperCase();
 }
 
+function trackOnline(socketId, cid) {
+  const pid = publicId(cid);
+  const old = socketPid.get(socketId);
+
+  if (old && old !== pid) {
+    const oldSet = onlineById.get(old);
+    if (oldSet) {
+      oldSet.delete(socketId);
+      if (!oldSet.size) onlineById.delete(old);
+    }
+  }
+
+  socketPid.set(socketId, pid);
+  if (!onlineById.has(pid)) onlineById.set(pid, new Set());
+  onlineById.get(pid).add(socketId);
+}
+
+function untrackOnline(socketId) {
+  const pid = socketPid.get(socketId);
+  socketPid.delete(socketId);
+  if (!pid) return;
+
+  const set = onlineById.get(pid);
+  if (set) {
+    set.delete(socketId);
+    if (!set.size) onlineById.delete(pid);
+  }
+}
+
+function acceptFriend(requesterId, accepterId) {
+  const info = (sid) => ({
+    id: publicId(clientIds.get(sid) || sid),
+    username: usernames.get(sid) || "Guest",
+    country: countryLabel((prefs.get(sid) || {}).me)
+  });
+
+  io.to(requesterId).emit("friend-accepted", info(accepterId));
+  io.to(accepterId).emit("friend-accepted", info(requesterId));
+}
+
 function countryLabel(code) {
   return COUNTRY_NAMES[code] || "";
 }
@@ -391,6 +439,9 @@ function leaveChat(socketId, notifyPartner = true) {
 
   activeUsers.delete(socketId);
   activeUsers.delete(partnerId);
+
+  friendRequests.delete(`${socketId}>${partnerId}`);
+  friendRequests.delete(`${partnerId}>${socketId}`);
 
   roomOf.delete(socketId);
   roomOf.delete(partnerId);
@@ -537,6 +588,7 @@ io.on("connection", (socket) => {
     const cid = cleanClientId(data && data.cid, socket.id);
 
     clientIds.set(socket.id, cid);
+    trackOnline(socket.id, cid);
     socket.emit("your-id", { id: publicId(cid) });
   });
 
@@ -550,6 +602,7 @@ io.on("connection", (socket) => {
 
     const cid = cleanClientId(info.cid, socket.id);
     clientIds.set(socket.id, cid);
+    trackOnline(socket.id, cid);
     socket.emit("your-id", { id: publicId(cid) });
 
     const left = banRemainingMs(cid, getIp(socket));
@@ -603,6 +656,142 @@ io.on("connection", (socket) => {
   // ----------------------------------
   // REPORT USER
   // ----------------------------------
+
+  // ----------------------------------
+  // FRIENDS
+  // ----------------------------------
+
+  socket.on("friend-request", () => {
+    if (!isWithinLimit(friendLimits, socket.id, 5, 60000)) return;
+
+    const partnerId = getPartner(socket.id);
+    if (!partnerId) return;
+
+    const myCid = clientIds.get(socket.id);
+    const theirCid = clientIds.get(partnerId);
+
+    if (!myCid || !theirCid || myCid === theirCid || isBlocked(myCid, theirCid)) return;
+
+    // If they already asked us, it is a match.
+    if (friendRequests.has(`${partnerId}>${socket.id}`)) {
+      friendRequests.delete(`${partnerId}>${socket.id}`);
+      acceptFriend(partnerId, socket.id);
+      return;
+    }
+
+    friendRequests.set(`${socket.id}>${partnerId}`, Date.now());
+
+    io.to(partnerId).emit("friend-request", {
+      id: publicId(myCid),
+      username: usernames.get(socket.id) || "Guest"
+    });
+
+    socket.emit("friend-request-sent");
+  });
+
+  socket.on("friend-accept", () => {
+    const partnerId = getPartner(socket.id);
+    if (!partnerId) return;
+
+    const key = `${partnerId}>${socket.id}`;
+    if (!friendRequests.has(key)) return;
+
+    friendRequests.delete(key);
+    acceptFriend(partnerId, socket.id);
+  });
+
+  socket.on("friends-status", (data) => {
+    if (!isWithinLimit(friendLimits, socket.id, 30, 60000)) return;
+
+    const myCid = clientIds.get(socket.id);
+    const ids = Array.isArray(data && data.ids) ? data.ids.slice(0, 100) : [];
+
+    const online = ids.filter((id) => {
+      if (typeof id !== "string" || !/^[0-9A-F]{6}$/.test(id)) return false;
+
+      return [...(onlineById.get(id) || [])].some((sid) => {
+        const cid = clientIds.get(sid);
+        return sid !== socket.id && cid && cid !== myCid && !isBlocked(myCid, cid);
+      });
+    });
+
+    socket.emit("friends-online", { online });
+  });
+
+  socket.on("invite-friend", (data) => {
+    if (!isWithinLimit(friendLimits, socket.id, 8, 60000)) return;
+
+    const id = data && typeof data.id === "string" ? data.id : "";
+    const myCid = clientIds.get(socket.id);
+    if (!myCid || !/^[0-9A-F]{6}$/.test(id)) return;
+
+    const target = [...(onlineById.get(id) || [])].find((sid) => {
+      const cid = clientIds.get(sid);
+      return sid !== socket.id && cid && cid !== myCid && !isBlocked(myCid, cid);
+    });
+
+    if (!target) {
+      socket.emit("invite-result", { ok: false, reason: "offline" });
+      return;
+    }
+
+    invites.set(`${socket.id}>${target}`, Date.now());
+
+    io.to(target).emit("friend-invite", {
+      id: publicId(myCid),
+      username: usernames.get(socket.id) || "Guest"
+    });
+
+    socket.emit("invite-result", { ok: true });
+  });
+
+  socket.on("invite-accept", (data) => {
+    const id = data && typeof data.id === "string" ? data.id : "";
+    const now = Date.now();
+
+    const inviter = [...(onlineById.get(id) || [])].find((sid) => {
+      const sent = invites.get(`${sid}>${socket.id}`);
+      return sent && now - sent < INVITE_TTL_MS;
+    });
+
+    if (!inviter) {
+      socket.emit("invite-result", { ok: false, reason: "expired" });
+      return;
+    }
+
+    invites.delete(`${inviter}>${socket.id}`);
+
+    for (const sid of [inviter, socket.id]) {
+      leaveChat(sid, true);
+      leaveGroup(sid);
+    }
+
+    const entryOf = (sid) => ({
+      username: usernames.get(sid) || "Guest",
+      mode: "text",
+      me: (prefs.get(sid) || {}).me || "ANY",
+      want: "ANY",
+      cid: clientIds.get(sid) || sid,
+      relaxed: true
+    });
+
+    pair(socket.id, entryOf(socket.id), inviter, entryOf(inviter));
+  });
+
+  socket.on("invite-block", (data) => {
+    const id = data && typeof data.id === "string" ? data.id : "";
+    const me = clientIds.get(socket.id);
+    if (!me || !/^[0-9A-F]{6}$/.test(id)) return;
+
+    for (const sid of onlineById.get(id) || []) {
+      const other = clientIds.get(sid);
+
+      if (other && other !== me) {
+        if (!blocks.has(me)) blocks.set(me, new Set());
+        if (blocks.get(me).size < 200) blocks.get(me).add(other);
+      }
+    }
+  });
 
   socket.on("report-user", (data) => {
     if (!isWithinLimit(reportLimits, socket.id, 5, 60000)) return;
@@ -662,6 +851,7 @@ io.on("connection", (socket) => {
     const uid = crypto.createHash("sha1").update(cid).digest("hex").slice(0, 6);
 
     clientIds.set(socket.id, cid);
+    trackOnline(socket.id, cid);
     usernames.set(socket.id, username);
     uidToCid.set(uid, cid);
     groupUsers.set(socket.id, { room, username, cid, uid });
@@ -792,6 +982,8 @@ io.on("connection", (socket) => {
     prefs.delete(socket.id);
     clientIds.delete(socket.id);
     reportLimits.delete(socket.id);
+    friendLimits.delete(socket.id);
+    untrackOnline(socket.id);
     messageLimits.delete(socket.id);
     signalLimits.delete(socket.id);
 
