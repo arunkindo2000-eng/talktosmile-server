@@ -323,6 +323,11 @@ function registerReport(reporter, reported, reportedSocketId, reason, username) 
   return true;
 }
 
+// Short public ID derived from the browser's client id. The same browser always gets the same ID.
+function publicId(cid) {
+  return crypto.createHash("sha1").update(String(cid)).digest("hex").slice(0, 6).toUpperCase();
+}
+
 function countryLabel(code) {
   return COUNTRY_NAMES[code] || "";
 }
@@ -417,6 +422,7 @@ function pair(joinerId, joinerEntry, waiterId, waiterEntry) {
     roomId,
     partnerId: joinerId,
     username: joinerEntry.username,
+    pid: publicId(joinerEntry.cid),
     country: countryLabel(joinerEntry.me),
     initiator: true
   });
@@ -425,6 +431,7 @@ function pair(joinerId, joinerEntry, waiterId, waiterEntry) {
     roomId,
     partnerId: waiterId,
     username: waiterEntry.username,
+    pid: publicId(waiterEntry.cid),
     country: countryLabel(waiterEntry.me),
     initiator: false
   });
@@ -525,6 +532,14 @@ io.on("connection", (socket) => {
   // START CHAT
   // ----------------------------------
 
+  // The browser says hello with its client id so it can see its own ID before chatting.
+  socket.on("hello", (data) => {
+    const cid = cleanClientId(data && data.cid, socket.id);
+
+    clientIds.set(socket.id, cid);
+    socket.emit("your-id", { id: publicId(cid) });
+  });
+
   socket.on("start-chat", (data) => {
     const info = data && typeof data === "object" ? data : {};
 
@@ -535,6 +550,7 @@ io.on("connection", (socket) => {
 
     const cid = cleanClientId(info.cid, socket.id);
     clientIds.set(socket.id, cid);
+    socket.emit("your-id", { id: publicId(cid) });
 
     const left = banRemainingMs(cid, getIp(socket));
 
@@ -656,7 +672,7 @@ io.on("connection", (socket) => {
     // The user may have left while the history was loading.
     if (!groupUsers.has(socket.id)) return;
 
-    socket.emit("group-joined", { label: groupLabel(country), uid, count: roomCount(room) });
+    socket.emit("group-joined", { label: groupLabel(country), uid, id: publicId(cid), count: roomCount(room) });
     socket.emit("group-history", history);
 
     io.to(room).emit("group-count", roomCount(room));
