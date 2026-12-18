@@ -141,6 +141,7 @@ app.get("/", (req, res) => {
       "Report and block",
       "Group chat with saved history",
       "Visitor statistics",
+      "Group voice rooms",
       "WebRTC signaling",
       "Next stranger",
       "Disconnect"
@@ -739,8 +740,16 @@ function findMatch(socket) {
 // SOCKET CONNECTION
 // ======================================
 
+// Group voice rooms (see voice-rooms.js)
+const voiceRooms = require("./voice-rooms")({
+  io, cleanClientId, cleanUsername, banRemainingMs, getIp, isWithinLimit,
+  registerReport, publicId, leaveChat, leaveGroup, clientIds, usernames, trackOnline
+});
+
 io.on("connection", (socket) => {
   console.log("USER CONNECTED:", socket.id);
+
+  voiceRooms.attach(socket);
 
   usernames.set(socket.id, "Guest");
 
@@ -1143,6 +1152,7 @@ io.on("connection", (socket) => {
   socket.on("disconnect", (reason) => {
     console.log("USER DISCONNECTED:", socket.id, reason);
 
+    voiceRooms.leave(socket.id);
     leaveChat(socket.id, true);
     leaveGroup(socket.id);
 
