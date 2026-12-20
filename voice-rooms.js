@@ -1,16 +1,31 @@
 "use strict";
-// Group voice rooms. People join a room, the leader (admin) can manage it.
-// Audio goes directly between the people (mesh), this file only handles rooms, roles and signaling.
+// Group voice rooms with a "stage": up to 20 people per room, up to 8 of them speaking at once.
+// The leader (admin) can manage custom rooms. Common rooms are always open.
+// Audio goes directly between people (WebRTC). The server decides who connects to whom,
+// because listeners only need to connect to speakers, not to each other.
 
 const crypto = require("crypto");
 
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_ROOMS = 60;
 const MIN_PEOPLE = 2;
-const MAX_PEOPLE = 8;
+const MAX_PEOPLE = 20;
 const DEFAULT_PEOPLE = 6;
+const MAX_STAGE = 8;     // people who can speak at the same time
 const MAX_MODS = 2;
 const MAX_BANS = 100;
+
+// Always-open rooms (no leader). Owners listed in VOICE_OWNER_IDS (public IDs like 4EAE82) can moderate them.
+const COMMON_ROOMS = [
+  { id: "GLOBAL", name: "🌍 Global Voice Room" },
+  { id: "INDIA1", name: "🇮🇳 India Voice Room" }
+];
+
+const OWNER_IDS = new Set(
+  (process.env.VOICE_OWNER_IDS || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean)
+);
+
+const COMMON_ACTIONS = ["mute", "unmute", "kick", "ban", "listener"];
 
 module.exports = function createVoiceRooms(deps) {
   const {
@@ -20,9 +35,34 @@ module.exports = function createVoiceRooms(deps) {
 
   const rooms = new Map();   // room id -> room
   const roomOf = new Map();  // socket id -> room id
-  const limits = { create: new Map(), msg: new Map(), signal: new Map(), admin: new Map(), list: new Map(), report: new Map() };
+  const limits = { create: new Map(), msg: new Map(), signal: new Map(), admin: new Map(), list: new Map(), report: new Map(), stage: new Map() };
 
   const channel = (room) => "vr:" + room.id;
+  const pairKey = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+
+  function makeRoom(opts) {
+    const max = Math.min(MAX_PEOPLE, Math.max(MIN_PEOPLE, opts.max || DEFAULT_PEOPLE));
+
+    return {
+      id: opts.id,
+      name: opts.name,
+      common: Boolean(opts.common),
+      adminCid: opts.adminCid || null,
+      members: new Map(),
+      links: new Map(),
+      locked: false,
+      hash: opts.hash || null,
+      isPublic: opts.isPublic !== false,
+      max,
+      maxStage: Math.min(max, MAX_STAGE),
+      banned: new Set(),
+      newMuted: false
+    };
+  }
+
+  for (const c of COMMON_ROOMS) {
+    rooms.set(c.id, makeRoom({ id: c.id, name: c.name, max: MAX_PEOPLE, common: true }));
+  }
 
   function newCode() {
     let code;
@@ -43,18 +83,23 @@ module.exports = function createVoiceRooms(deps) {
     return text || fallback;
   }
 
+  const speakerCount = (room) => [...room.members.values()].filter((m) => m.speaker).length;
+
   const membersView = (room) =>
     [...room.members.entries()].map(([sid, m]) => ({
-      sid, name: m.name, uid: m.uid, role: m.role, muted: m.muted, mic: m.mic
+      sid, name: m.name, uid: m.uid, role: m.role, muted: m.muted, mic: m.mic, speaker: m.speaker, epoch: m.epoch
     }));
 
   const roomView = (room) => ({
     id: room.id,
     name: room.name,
+    common: room.common,
     locked: room.locked,
     protected: Boolean(room.hash),
     isPublic: room.isPublic,
     max: room.max,
+    stage: room.maxStage,
+    speakers: speakerCount(room),
     newMuted: room.newMuted,
     count: room.members.size
   });
@@ -72,15 +117,56 @@ module.exports = function createVoiceRooms(deps) {
     return id ? rooms.get(id) : null;
   }
 
-  function addMember(room, socket, name, cid, role) {
+  // Works out which pairs of people need an audio connection (at least one of them speaks)
+  // and tells the browsers to connect or disconnect. Rebuilds a pair when someone's stage state changed.
+  function syncLinks(room) {
+    const sids = [...room.members.keys()];
+    const wanted = new Map();
+
+    for (let i = 0; i < sids.length; i++) {
+      for (let j = i + 1; j < sids.length; j++) {
+        const a = room.members.get(sids[i]);
+        const b = room.members.get(sids[j]);
+
+        if (a.speaker || b.speaker) {
+          wanted.set(pairKey(sids[i], sids[j]), { a: sids[i], b: sids[j], ea: a.epoch, eb: b.epoch });
+        }
+      }
+    }
+
+    for (const [key, link] of [...room.links]) {
+      if (wanted.has(key)) continue;
+
+      room.links.delete(key);
+
+      for (const [sid, other] of [[link.a, link.b], [link.b, link.a]]) {
+        if (room.members.has(sid)) io.to(sid).emit("vr-unlink", { peer: other });
+      }
+    }
+
+    for (const [key, w] of wanted) {
+      const old = room.links.get(key);
+      if (old && old.ea === w.ea && old.eb === w.eb) continue;
+
+      const token = crypto.randomBytes(4).toString("hex");
+      room.links.set(key, { ...w, token });
+
+      // The older member waits, the newer one sends the offer.
+      io.to(w.a).emit("vr-link", { peer: w.b, initiator: false, token });
+      io.to(w.b).emit("vr-link", { peer: w.a, initiator: true, token });
+    }
+  }
+
+  function addMember(room, socket, name, cid, role, speaker) {
     clientIds.set(socket.id, cid);
     trackOnline(socket.id, cid);
     usernames.set(socket.id, name);
 
     room.members.set(socket.id, {
-      name, cid, uid: publicId(cid), role,
+      name, cid, uid: publicId(cid), role, speaker,
       muted: role === "member" && room.newMuted,
-      mic: true
+      mic: true,
+      epoch: 0
     });
 
     roomOf.set(socket.id, room.id);
@@ -98,6 +184,7 @@ module.exports = function createVoiceRooms(deps) {
 
     broadcast(room);
     system(room, `${me.name} joined`);
+    syncLinks(room);
   }
 
   function removeMember(socketId) {
@@ -112,12 +199,13 @@ module.exports = function createVoiceRooms(deps) {
     if (target) target.leave(channel(room));
 
     if (!room.members.size) {
-      rooms.delete(room.id);
+      room.links.clear();
+      if (!room.common) rooms.delete(room.id);
       return;
     }
 
-    // If the leader left, the oldest moderator (or oldest member) becomes leader.
-    if (member && member.role === "admin") {
+    // Custom rooms: if the leader left, the oldest moderator (or oldest member) becomes leader.
+    if (!room.common && member && member.role === "admin") {
       const all = [...room.members.values()];
       const next = all.find((m) => m.role === "mod") || all[0];
 
@@ -129,6 +217,7 @@ module.exports = function createVoiceRooms(deps) {
 
     if (member) system(room, `${member.name} left`);
     broadcast(room);
+    syncLinks(room);
   }
 
   function kickMember(room, socketId, message, ban) {
@@ -151,6 +240,7 @@ module.exports = function createVoiceRooms(deps) {
     }
 
     room.members.clear();
+    room.links.clear();
     rooms.delete(room.id);
   }
 
@@ -171,13 +261,11 @@ module.exports = function createVoiceRooms(deps) {
     socket.on("vr-list", () => {
       if (!isWithinLimit(limits.list, socket.id, 20, 60000)) return;
 
-      const list = [...rooms.values()]
-        .filter((r) => r.isPublic)
-        .map(roomView)
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 30);
+      const all = [...rooms.values()].filter((r) => r.isPublic).map(roomView);
+      const common = all.filter((r) => r.common);
+      const custom = all.filter((r) => !r.common).sort((a, b) => b.count - a.count).slice(0, 28);
 
-      socket.emit("vr-rooms", list);
+      socket.emit("vr-rooms", [...common, ...custom]);
     });
 
     socket.on("vr-create", (data) => {
@@ -196,27 +284,21 @@ module.exports = function createVoiceRooms(deps) {
       leaveChat(socket.id, true);
       leaveGroup(socket.id);
 
-      const max = Math.min(MAX_PEOPLE, Math.max(MIN_PEOPLE, parseInt(info.max, 10) || DEFAULT_PEOPLE));
       const name = cleanUsername(info.username);
 
-      const room = {
+      const room = makeRoom({
         id: newCode(),
         name: cleanText(info.name, 30, name + "'s room"),
         adminCid: cid,
-        members: new Map(),
-        locked: false,
-        hash: null,
-        isPublic: info.isPublic !== false,
-        max,
-        banned: new Set(),
-        newMuted: false
-      };
+        max: parseInt(info.max, 10) || DEFAULT_PEOPLE,
+        isPublic: info.isPublic !== false
+      });
 
       const pass = typeof info.password === "string" ? info.password.slice(0, 40) : "";
       if (pass) room.hash = hashPass(room, pass);
 
       rooms.set(room.id, room);
-      addMember(room, socket, name, cid, "admin");
+      addMember(room, socket, name, cid, "admin", !info.listen);
       announceJoin(socket, room);
     });
 
@@ -236,9 +318,10 @@ module.exports = function createVoiceRooms(deps) {
       if (alreadyIn) return fail("You are already in this room on another tab.");
 
       const hasAdmin = [...room.members.values()].some((m) => m.role === "admin");
-      const returningLeader = cid === room.adminCid && !hasAdmin;
+      const returningLeader = !room.common && cid === room.adminCid && !hasAdmin;
+      const isOwner = room.common && OWNER_IDS.has(publicId(cid));
 
-      if (room.members.size >= room.max && !room.members.has(socket.id)) return fail("This room is full.");
+      if (room.members.size >= room.max) return fail("This room is full.");
       if (room.locked && !returningLeader) return fail("This room is locked by the leader.");
 
       if (room.hash && !returningLeader) {
@@ -250,8 +333,16 @@ module.exports = function createVoiceRooms(deps) {
       leaveChat(socket.id, true);
       leaveGroup(socket.id);
 
-      addMember(room, socket, cleanUsername(info.username), cid, returningLeader ? "admin" : "member");
+      const wantsStage = !info.listen && !room.common;
+      const stageFree = speakerCount(room) < room.maxStage;
+      const role = returningLeader || isOwner ? "admin" : "member";
+
+      addMember(room, socket, cleanUsername(info.username), cid, role, wantsStage && stageFree);
       announceJoin(socket, room);
+
+      if (wantsStage && !stageFree) {
+        socket.emit("vr-system", { text: "The stage is full, so you joined as a listener. Tap Join stage when a spot is free." });
+      }
     });
 
     socket.on("vr-leave", () => {
@@ -259,16 +350,38 @@ module.exports = function createVoiceRooms(deps) {
       socket.emit("vr-left");
     });
 
-    // WebRTC signaling between two people in the same room.
-    socket.on("vr-signal", (data) => {
-      if (!isWithinLimit(limits.signal, socket.id, 400, 10000)) return;
+    // Go on stage (speak) or step down (listen only).
+    socket.on("vr-stage", (data) => {
+      if (!isWithinLimit(limits.stage, socket.id, 20, 10000)) return;
 
       const room = roomFor(socket.id);
-      if (!room || !data || typeof data.to !== "string") return;
+      if (!room) return;
+
+      const me = room.members.get(socket.id);
+      const want = Boolean(data && data.speaker);
+      if (me.speaker === want) return;
+
+      if (want && speakerCount(room) >= room.maxStage) return fail("The stage is full right now. Please try again in a moment.");
+
+      me.speaker = want;
+      me.epoch += 1;
+      broadcast(room);
+      syncLinks(room);
+    });
+
+    // WebRTC signaling between two people who have a link in this room.
+    socket.on("vr-signal", (data) => {
+      if (!isWithinLimit(limits.signal, socket.id, 600, 10000)) return;
+
+      const room = roomFor(socket.id);
+      if (!room || !data || typeof data.to !== "string" || typeof data.token !== "string") return;
       if (data.to === socket.id || !room.members.has(data.to)) return;
       if (!data.data || typeof data.data !== "object") return;
 
-      io.to(data.to).emit("vr-signal", { from: socket.id, data: data.data });
+      const link = room.links.get(pairKey(socket.id, data.to));
+      if (!link || link.token !== data.token) return;   // old or invalid connection attempt
+
+      io.to(data.to).emit("vr-signal", { from: socket.id, token: data.token, data: data.data });
     });
 
     socket.on("vr-mic", (data) => {
@@ -305,6 +418,9 @@ module.exports = function createVoiceRooms(deps) {
       const isMod = me.role === "mod";
       if (!isAdmin && !isMod) return;
 
+      // Common rooms only allow basic moderation by the owners.
+      if (room.common && !COMMON_ACTIONS.includes(data.action)) return;
+
       const target = typeof data.target === "string" ? room.members.get(data.target) : null;
       const targetSid = data.target;
       const canManage = target && targetSid !== socket.id && (isAdmin || (isMod && target.role === "member"));
@@ -315,6 +431,13 @@ module.exports = function createVoiceRooms(deps) {
           if (!canManage) return;
           target.muted = data.action === "mute";
           return broadcast(room);
+
+        case "listener":
+          if (!canManage || !target.speaker) return;
+          target.speaker = false;
+          target.epoch += 1;
+          broadcast(room);
+          return syncLinks(room);
 
         case "kick":
           if (!canManage) return;
