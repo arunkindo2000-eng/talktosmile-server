@@ -142,6 +142,7 @@ app.get("/", (req, res) => {
       "Group chat with saved history",
       "Visitor statistics",
       "Group voice rooms",
+      "Video chat (1-to-1)",
       "WebRTC signaling",
       "Next stranger",
       "Disconnect"
@@ -360,7 +361,7 @@ function cleanCountry(value) {
 }
 
 function cleanMode(value) {
-  return value === "voice" ? "voice" : "text";
+  return value === "voice" || value === "video" ? value : "text";
 }
 
 function cleanClientId(value, fallback) {
