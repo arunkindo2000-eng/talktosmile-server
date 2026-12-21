@@ -864,19 +864,16 @@ async function answerOffer(data, withVideo) {
 socket.on("offer", async (data) => {
   if (state !== "chatting" || pc || !data) return;
 
-  // A video call only starts after the other person accepts.
-  if (data.video) {
-    if (!wantVideo) return;
+  // A video call only works on the video page.
+  if (data.video && !wantVideo) return;
 
-    showNotice("request", "📹 Your match wants to start a video call", [
-      { label: "Accept", run: () => answerOffer(data, true) },
-      { label: "Decline", run: () => { pendingCandidates = []; socket.emit("voice-end"); } }
-    ]);
+  // Every call (voice or video) starts only after the other person taps Accept.
+  const text = data.video ? "📹 Your match wants to start a video call" : "🎙 Your match wants to start a voice call";
 
-    return;
-  }
-
-  await answerOffer(data, false);
+  showNotice("request", text, [
+    { label: "Accept", run: () => answerOffer(data, Boolean(data.video)) },
+    { label: "Decline", run: () => { pendingCandidates = []; socket.emit("voice-end"); } }
+  ]);
 });
 
 socket.on("answer", async (data) => {
