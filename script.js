@@ -966,5 +966,10 @@ if (SERVER_URL_MISSING) {
 
 renderFriends();
 setInterval(requestFriendStatus, 25000);
+
+// Shows at the bottom of the page so you can see which script is running.
+const verEl = $("ver");
+if (verEl) verEl.textContent = "script: v15 ✅ video + consent";
+
 updateButtons();
 initFirebase();
